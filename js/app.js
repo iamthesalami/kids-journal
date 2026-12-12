@@ -485,13 +485,41 @@
     return true;
   }
 
+  // Flight recorder: every export step is saved to storage immediately, so if iOS kills
+  // the page mid-export we can still see how far it got on the next launch.
+  const XLOG_KEY = 'kj_export_log';
+  let xlogStart = 0;
+  function xlog(msg) {
+    try {
+      const lines = JSON.parse(localStorage.getItem(XLOG_KEY) || '[]');
+      lines.push(`${Math.round(performance.now() - xlogStart)}ms ${msg}`);
+      localStorage.setItem(XLOG_KEY, JSON.stringify(lines.slice(-60)));
+    } catch { /* logging must never break the export */ }
+  }
+  function reportInterruptedExport() {
+    try {
+      const lines = JSON.parse(localStorage.getItem(XLOG_KEY) || '[]');
+      if (!lines.length) return;
+      localStorage.removeItem(XLOG_KEY);
+      const last = lines[lines.length - 1];
+      if (/ (DONE|ERROR)/.test(last)) return;
+      alert('The last export was interrupted (the app was closed by iOS). Please screenshot this and send it to Claude:\n\n' + lines.slice(-12).join('\n'));
+    } catch { /* ignore */ }
+  }
+  const tick = () => new Promise((r) => setTimeout(r, 0)); // let the screen repaint
+
   async function exportAllData() {
     const label = $('#btn-export span');
     const original = label.textContent;
     label.textContent = 'Preparing export…';
+    xlogStart = performance.now();
+    localStorage.removeItem(XLOG_KEY);
+    xlog('start');
     try {
       await buildAndDeliverExport();
+      xlog('DONE');
     } catch (err) {
+      xlog('ERROR ' + (err && err.name) + ': ' + (err && err.message));
       alert('Sorry, the export failed: ' + (err && err.message ? err.message : err));
     } finally {
       label.textContent = original;
@@ -506,6 +534,7 @@
     const entries = (await DB.getAllEntries()).slice().sort((a, b) => a.createdAt.localeCompare(b.createdAt));
     const notes = (await DB.getAllNotes()).slice().sort((a, b) => a.createdAt.localeCompare(b.createdAt));
     const total = entries.length + notes.length;
+    xlog(`loaded ${entries.length} moments, ${notes.length} notes`);
     const zip = createZip();
     const journal = [];
     let done = 0;
@@ -520,19 +549,23 @@
 
     for (const entry of entries) {
       const folder = folderFor('Moments', stampFor(entry.createdAt));
+      xlog(`moment ${done + 1}/${total}: reading photos`);
       const photos = await DB.getPhotosForEntry(entry.id);
       const names = [];
       let n = 1;
       for (const p of photos) {
         const fname = `photo-${n++}.${extFor(p.blob)}`;
+        xlog(`  photo ${p.blob.size} bytes ${p.blob.type}`);
         await zip.add(`${folder}/${fname}`, p.blob);
         names.push(fname);
       }
       await zip.add(`${folder}/moment.txt`, `${stampFor(entry.createdAt)}\n\n${entry.text || ''}\n`);
       journal.push(`— ${stampFor(entry.createdAt)}${entry.migrated ? ' (migrated)' : ''}\n${entry.text || '(photo only)'}${names.length ? `\n[photos: ${folder}/ — ${names.join(', ')}]` : ''}\n`);
       label.textContent = `Preparing export… ${++done}/${total}`;
+      await tick();
     }
 
+    xlog('moments done');
     const noteLines = [];
     for (const note of notes) {
       const folder = folderFor('Notes', stampFor(note.createdAt), safeName(note.title));
@@ -548,13 +581,16 @@
       await zip.add(`${folder}/note.txt`, body);
       noteLines.push(`— ${note.title || '(untitled)'} (${stampFor(note.createdAt)})\n${note.text || ''}${names.length ? `\n[photos: ${folder}/ — ${names.join(', ')}]` : ''}\n`);
       label.textContent = `Preparing export… ${++done}/${total}`;
+      await tick();
     }
 
+    xlog('notes done');
     await zip.add('journal.txt', `KIDS JOURNAL — exported ${stampFor(new Date().toISOString())}\n\nMOMENTS\n\n${journal.join('\n')}\n${noteLines.length ? `\nNOTES\n\n${noteLines.join('\n')}\n` : ''}`);
     await zip.add('tasks.json', JSON.stringify(tasks, null, 2));
 
     const filename = `kids-journal-export-${new Date().toISOString().slice(0, 10)}.zip`;
     const file = new File([zip.finish()], filename, { type: 'application/zip' });
+    xlog(`zip built ${file.size} bytes; opening share sheet`);
 
     // Try straight away; if Safari refuses (the original tap has expired while we
     // built the file), show a button so the user's next tap can do it.
@@ -1160,6 +1196,7 @@
 
     renderTimeline();
     updateBottomBarNav();
+    reportInterruptedExport();
 
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.register('./sw.js').catch(() => { /* offline caching just won't be available */ });
