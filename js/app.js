@@ -358,13 +358,103 @@
   // ---------------------------------------------------------------
   // Settings view — just data management, no personalisation fields.
   // ---------------------------------------------------------------
-  function blobToDataURL(blob) {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(reader.result);
-      reader.onerror = reject;
-      reader.readAsDataURL(blob);
-    });
+  // ---- Minimal ZIP writer (no compression — photos are already compressed) ----
+  // Memory-safe on purpose: each photo is read once to get its checksum, then released.
+  // The finished archive is stitched together from Blob pieces, which the browser keeps
+  // on disk, so it never exists as one giant string in memory (that crashed iOS before).
+  const CRC_TABLE = (() => {
+    const t = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1;
+      t[n] = c >>> 0;
+    }
+    return t;
+  })();
+
+  function crc32(bytes) {
+    let crc = 0xFFFFFFFF;
+    for (let i = 0; i < bytes.length; i++) crc = CRC_TABLE[(crc ^ bytes[i]) & 0xFF] ^ (crc >>> 8);
+    return (crc ^ 0xFFFFFFFF) >>> 0;
+  }
+
+  function createZip() {
+    const enc = new TextEncoder();
+    const parts = [];
+    const central = [];
+    let offset = 0;
+    const now = new Date();
+    const dosTime = (now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1);
+    const dosDate = ((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate();
+
+    return {
+      async add(name, data) {
+        const blob = typeof data === 'string' ? new Blob([data]) : data;
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        const crc = crc32(bytes);
+        const nameBytes = enc.encode(name);
+        const h = new DataView(new ArrayBuffer(30));
+        h.setUint32(0, 0x04034b50, true);
+        h.setUint16(4, 20, true);
+        h.setUint16(6, 0x0800, true); // names are UTF-8
+        h.setUint16(10, dosTime, true);
+        h.setUint16(12, dosDate, true);
+        h.setUint32(14, crc, true);
+        h.setUint32(18, bytes.length, true);
+        h.setUint32(22, bytes.length, true);
+        h.setUint16(26, nameBytes.length, true);
+        parts.push(h.buffer, nameBytes, blob);
+        central.push({ nameBytes, crc, size: bytes.length, offset });
+        offset += 30 + nameBytes.length + bytes.length;
+      },
+      finish() {
+        const cdStart = offset;
+        let cdSize = 0;
+        for (const f of central) {
+          const h = new DataView(new ArrayBuffer(46));
+          h.setUint32(0, 0x02014b50, true);
+          h.setUint16(4, 20, true);
+          h.setUint16(6, 20, true);
+          h.setUint16(8, 0x0800, true);
+          h.setUint16(12, dosTime, true);
+          h.setUint16(14, dosDate, true);
+          h.setUint32(16, f.crc, true);
+          h.setUint32(20, f.size, true);
+          h.setUint32(24, f.size, true);
+          h.setUint16(28, f.nameBytes.length, true);
+          h.setUint32(42, f.offset, true);
+          parts.push(h.buffer, f.nameBytes);
+          cdSize += 46 + f.nameBytes.length;
+        }
+        if (cdStart + cdSize > 0xFFFFFFF0) throw new Error('Export is too large for a single ZIP (over 4 GB).');
+        const end = new DataView(new ArrayBuffer(22));
+        end.setUint32(0, 0x06054b50, true);
+        end.setUint16(8, central.length, true);
+        end.setUint16(10, central.length, true);
+        end.setUint32(12, cdSize, true);
+        end.setUint32(16, cdStart, true);
+        parts.push(end.buffer);
+        return new Blob(parts, { type: 'application/zip' });
+      },
+    };
+  }
+
+  const pad2 = (n) => String(n).padStart(2, '0');
+  function stampFor(iso) {
+    const d = new Date(iso);
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}.${pad2(d.getMinutes())}`;
+  }
+  function safeName(s) {
+    return String(s || '').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '').trim().slice(0, 40);
+  }
+  function extFor(blob) {
+    const t = (blob.type || '').toLowerCase();
+    if (t.includes('jpeg') || t.includes('jpg')) return 'jpg';
+    if (t.includes('png')) return 'png';
+    if (t.includes('heic')) return 'heic';
+    if (t.includes('webp')) return 'webp';
+    if (t.includes('gif')) return 'gif';
+    return 'img';
   }
 
   // The built export file waits here so the "tap to save" button can use it.
@@ -410,32 +500,61 @@
 
   async function buildAndDeliverExport() {
     $('#export-ready').hidden = true;
-    const entries = await DB.getAllEntries();
-    const photosMap = await DB.getAllPhotosGrouped();
-    const notes = await DB.getAllNotes();
-    const notePhotosMap = await DB.getAllNotePhotosGrouped();
-    const out = { exportedAt: new Date().toISOString(), entries: [], notes: [], tasks };
+    const label = $('#btn-export span');
+    // Entries/notes are small; photos are fetched one moment at a time below so we
+    // never hold all of them in memory together.
+    const entries = (await DB.getAllEntries()).slice().sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    const notes = (await DB.getAllNotes()).slice().sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    const total = entries.length + notes.length;
+    const zip = createZip();
+    const journal = [];
+    let done = 0;
+    const used = new Set();
+    const folderFor = (kind, stamp, extra) => {
+      let base = `${kind}/${stamp}${extra ? ' ' + extra : ''}`;
+      let name = base, i = 2;
+      while (used.has(name)) name = `${base} (${i++})`;
+      used.add(name);
+      return name;
+    };
 
     for (const entry of entries) {
-      const photos = photosMap.get(entry.id) || [];
-      const photoData = [];
+      const folder = folderFor('Moments', stampFor(entry.createdAt));
+      const photos = await DB.getPhotosForEntry(entry.id);
+      const names = [];
+      let n = 1;
       for (const p of photos) {
-        photoData.push({ dataUrl: await blobToDataURL(p.blob), type: p.blob.type });
+        const fname = `photo-${n++}.${extFor(p.blob)}`;
+        await zip.add(`${folder}/${fname}`, p.blob);
+        names.push(fname);
       }
-      out.entries.push({ ...entry, photos: photoData });
+      await zip.add(`${folder}/moment.txt`, `${stampFor(entry.createdAt)}\n\n${entry.text || ''}\n`);
+      journal.push(`— ${stampFor(entry.createdAt)}${entry.migrated ? ' (migrated)' : ''}\n${entry.text || '(photo only)'}${names.length ? `\n[photos: ${folder}/ — ${names.join(', ')}]` : ''}\n`);
+      label.textContent = `Preparing export… ${++done}/${total}`;
     }
 
+    const noteLines = [];
     for (const note of notes) {
-      const photos = notePhotosMap.get(note.id) || [];
-      const photoData = [];
+      const folder = folderFor('Notes', stampFor(note.createdAt), safeName(note.title));
+      const photos = await DB.getPhotosForNote(note.id);
+      const names = [];
+      let n = 1;
       for (const p of photos) {
-        photoData.push({ dataUrl: await blobToDataURL(p.blob), type: p.blob.type });
+        const fname = `photo-${n++}.${extFor(p.blob)}`;
+        await zip.add(`${folder}/${fname}`, p.blob);
+        names.push(fname);
       }
-      out.notes.push({ ...note, photos: photoData });
+      const body = `${note.title || '(untitled)'}\n${stampFor(note.createdAt)}\n\n${note.text || ''}\n`;
+      await zip.add(`${folder}/note.txt`, body);
+      noteLines.push(`— ${note.title || '(untitled)'} (${stampFor(note.createdAt)})\n${note.text || ''}${names.length ? `\n[photos: ${folder}/ — ${names.join(', ')}]` : ''}\n`);
+      label.textContent = `Preparing export… ${++done}/${total}`;
     }
 
-    const filename = `kids-journal-export-${new Date().toISOString().slice(0, 10)}.json`;
-    const file = new File([JSON.stringify(out, null, 2)], filename, { type: 'application/json' });
+    await zip.add('journal.txt', `KIDS JOURNAL — exported ${stampFor(new Date().toISOString())}\n\nMOMENTS\n\n${journal.join('\n')}\n${noteLines.length ? `\nNOTES\n\n${noteLines.join('\n')}\n` : ''}`);
+    await zip.add('tasks.json', JSON.stringify(tasks, null, 2));
+
+    const filename = `kids-journal-export-${new Date().toISOString().slice(0, 10)}.zip`;
+    const file = new File([zip.finish()], filename, { type: 'application/zip' });
 
     // Try straight away; if Safari refuses (the original tap has expired while we
     // built the file), show a button so the user's next tap can do it.
