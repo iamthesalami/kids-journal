@@ -367,7 +367,49 @@
     });
   }
 
+  // The built export file waits here so the "tap to save" button can use it.
+  let pendingExportFile = null;
+
+  // Hands the finished file to the user. iPhone Safari (especially the installed
+  // home-screen app) silently ignores hidden download links, so we prefer the native
+  // share sheet ("Save to Files", AirDrop, Mail...) and only fall back to a link.
+  async function deliverExportFile(file) {
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      try {
+        await navigator.share({ files: [file], title: 'Kids Journal export' });
+        return true;
+      } catch (err) {
+        if (err && err.name === 'AbortError') return true; // user closed the sheet on purpose
+        return false; // e.g. NotAllowedError: the tap was too long ago — needs a fresh tap
+      }
+    }
+    // No file sharing (e.g. desktop browsers): classic download link.
+    const url = URL.createObjectURL(file);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = file.name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    return true;
+  }
+
   async function exportAllData() {
+    const label = $('#btn-export span');
+    const original = label.textContent;
+    label.textContent = 'Preparing export…';
+    try {
+      await buildAndDeliverExport();
+    } catch (err) {
+      alert('Sorry, the export failed: ' + (err && err.message ? err.message : err));
+    } finally {
+      label.textContent = original;
+    }
+  }
+
+  async function buildAndDeliverExport() {
+    $('#export-ready').hidden = true;
     const entries = await DB.getAllEntries();
     const photosMap = await DB.getAllPhotosGrouped();
     const notes = await DB.getAllNotes();
@@ -392,15 +434,27 @@
       out.notes.push({ ...note, photos: photoData });
     }
 
-    const blob = new Blob([JSON.stringify(out, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `kids-journal-export-${new Date().toISOString().slice(0, 10)}.json`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    const filename = `kids-journal-export-${new Date().toISOString().slice(0, 10)}.json`;
+    const file = new File([JSON.stringify(out, null, 2)], filename, { type: 'application/json' });
+
+    // Try straight away; if Safari refuses (the original tap has expired while we
+    // built the file), show a button so the user's next tap can do it.
+    const delivered = await deliverExportFile(file);
+    if (!delivered) {
+      pendingExportFile = file;
+      $('#export-ready').hidden = false;
+    }
+  }
+
+  async function savePendingExport() {
+    if (!pendingExportFile) return;
+    const ok = await deliverExportFile(pendingExportFile);
+    if (ok) {
+      pendingExportFile = null;
+      $('#export-ready').hidden = true;
+    } else {
+      alert('Your browser would not open the save/share sheet. Try opening Kids Journal in Safari rather than the home-screen icon, then export again.');
+    }
   }
 
   async function clearAllData() {
@@ -961,6 +1015,7 @@
 
     $('#btn-settings-back').addEventListener('click', () => showView('timeline'));
     $('#btn-export').addEventListener('click', exportAllData);
+    $('#btn-export-save').addEventListener('click', savePendingExport);
     $('#btn-clear-data').addEventListener('click', clearAllData);
 
     $('#btn-migrate-back').addEventListener('click', () => { showView('timeline'); renderTimeline(); });
