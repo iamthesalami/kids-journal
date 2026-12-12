@@ -1334,6 +1334,8 @@
     renderTimeline();
     updateBottomBarNav();
     reportInterruptedExport();
+    // Keep in step with CACHE_NAME in sw.js: shows which build of the app is running.
+    $('#app-version').textContent = 'Version 14';
 
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.register('./sw.js').catch(() => { /* offline caching just won't be available */ });

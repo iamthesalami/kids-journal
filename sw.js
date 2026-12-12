@@ -4,7 +4,7 @@
  * Bump CACHE_NAME whenever any cached file changes so the browser fetches
  * fresh copies instead of serving stale ones from an old cache.
  */
-const CACHE_NAME = 'kids-journal-v13';
+const CACHE_NAME = 'kids-journal-v14';
 
 const SHELL_FILES = [
   './',
@@ -22,7 +22,9 @@ const SHELL_FILES = [
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME)
-      .then((cache) => cache.addAll(SHELL_FILES))
+      // cache:'reload' skips the browser's HTTP cache (GitHub Pages allows reuse for
+      // 10 minutes), otherwise an update could quietly re-save the OLD files.
+      .then((cache) => cache.addAll(SHELL_FILES.map((u) => new Request(u, { cache: 'reload' }))))
       .then(() => self.skipWaiting())
   );
 });
