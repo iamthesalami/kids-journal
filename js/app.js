@@ -457,31 +457,149 @@
     return 'img';
   }
 
-  // The built export file waits here so the "tap to save" button can use it.
-  let pendingExportFile = null;
+  // ---- Word (.docx) builder ----
+  // A .docx is just a ZIP of XML files, so we reuse createZip(). Photos are shrunk to
+  // ~1400px JPEGs first so the document stays small enough for Word to open comfortably
+  // (the full-size originals are in the ZIP export).
+  const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+  const XML_HEAD = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
 
-  // Hands the finished file to the user. iPhone Safari (especially the installed
+  const xmlEsc = (s) => String(s == null ? '' : s)
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '')
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+  function runsFor(text, rPr) {
+    return String(text).split('\n').map((line, i) =>
+      `${i ? '<w:r><w:br/></w:r>' : ''}<w:r>${rPr ? `<w:rPr>${rPr}</w:rPr>` : ''}<w:t xml:space="preserve">${xmlEsc(line)}</w:t></w:r>`
+    ).join('');
+  }
+  const para = (inner, pPr) => `<w:p>${pPr ? `<w:pPr>${pPr}</w:pPr>` : ''}${inner}</w:p>`;
+
+  async function downscalePhoto(blob) {
+    const url = URL.createObjectURL(blob);
+    try {
+      const img = new Image();
+      img.src = url;
+      await img.decode(); // also applies the photo's EXIF rotation on iOS
+      const w0 = img.naturalWidth, h0 = img.naturalHeight;
+      if (!w0 || !h0) return null;
+      const scale = Math.min(1, 1400 / Math.max(w0, h0));
+      const w = Math.max(1, Math.round(w0 * scale));
+      const h = Math.max(1, Math.round(h0 * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(0, 0, w, h);
+      ctx.drawImage(img, 0, 0, w, h);
+      const out = await new Promise((res) => canvas.toBlob(res, 'image/jpeg', 0.82));
+      canvas.width = canvas.height = 0; // release the pixel memory straight away
+      return out ? { blob: out, w, h } : null;
+    } catch {
+      return null; // e.g. a format this browser can't decode; the original is still in the ZIP
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+
+  function imageXml(rid, n, cx, cy) {
+    return `<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="${cx}" cy="${cy}"/>` +
+      `<wp:docPr id="${n}" name="Photo ${n}"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">` +
+      `<pic:pic><pic:nvPicPr><pic:cNvPr id="${n}" name="photo${n}.jpeg"/><pic:cNvPicPr/></pic:nvPicPr>` +
+      `<pic:blipFill><a:blip r:embed="${rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>` +
+      `<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>` +
+      `</pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>`;
+  }
+
+  function createDocx() {
+    const zip = createZip();
+    const body = [];
+    const rels = [];
+    let imgN = 0;
+    const api = {
+      heading(text, level) { body.push(para(runsFor(text), `<w:pStyle w:val="Heading${level}"/>`)); },
+      meta(text) { body.push(para(runsFor(text, '<w:i/><w:color w:val="808080"/><w:sz w:val="18"/>'), '<w:keepNext/><w:spacing w:after="40"/>')); },
+      text(t) { if (t) body.push(para(runsFor(t))); },
+      async photo(blob, label) {
+        const img = await downscalePhoto(blob);
+        if (!img) {
+          body.push(para(runsFor(`[photo could not be embedded: ${label}]`, '<w:i/><w:color w:val="808080"/>')));
+          return;
+        }
+        imgN++;
+        const name = `image${imgN}.jpeg`;
+        await zip.add(`word/media/${name}`, img.blob);
+        const rid = `rIdImg${imgN}`;
+        rels.push(`<Relationship Id="${rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/${name}"/>`);
+        // Treat pixels as 96 per inch, then fit inside 5.5in x 6in.
+        const fit = Math.min(1, 5.5 / (img.w / 96), 6 / (img.h / 96));
+        const cx = Math.round((img.w / 96) * fit * 914400);
+        const cy = Math.round((img.h / 96) * fit * 914400);
+        body.push(para(imageXml(rid, imgN, cx, cy), '<w:spacing w:after="160"/>'));
+      },
+      async finish() {
+        const W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"';
+        const sect = '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134" w:header="567" w:footer="567" w:gutter="0"/></w:sectPr>';
+        await zip.add('[Content_Types].xml', `${XML_HEAD}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">` +
+          '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+          '<Default Extension="xml" ContentType="application/xml"/>' +
+          '<Default Extension="jpeg" ContentType="image/jpeg"/>' +
+          '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>' +
+          '<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>');
+        await zip.add('_rels/.rels', `${XML_HEAD}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
+          '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>');
+        await zip.add('word/_rels/document.xml.rels', `${XML_HEAD}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
+          '<Relationship Id="rIdStyles" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>' +
+          `${rels.join('')}</Relationships>`);
+        const style = (id, name, sz, before) =>
+          `<w:style w:type="paragraph" w:styleId="${id}"><w:name w:val="${name}"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/>` +
+          `<w:pPr><w:keepNext/><w:spacing w:before="${before}" w:after="120"/></w:pPr><w:rPr><w:b/><w:sz w:val="${sz}"/></w:rPr></w:style>`;
+        await zip.add('word/styles.xml', `${XML_HEAD}<w:styles ${W}>` +
+          '<w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Georgia" w:hAnsi="Georgia" w:cs="Georgia"/><w:sz w:val="22"/></w:rPr></w:rPrDefault>' +
+          '<w:pPrDefault><w:pPr><w:spacing w:after="120" w:line="276" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults>' +
+          '<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>' +
+          style('Heading1', 'heading 1', 36, 360) + style('Heading2', 'heading 2', 28, 320) + style('Heading3', 'heading 3', 24, 240) +
+          '</w:styles>');
+        await zip.add('word/document.xml', `${XML_HEAD}<w:document ${W} xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" ` +
+          'xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" ' +
+          `xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><w:body>${body.join('')}${sect}</w:body></w:document>`);
+        return zip.finish();
+      },
+    };
+    return api;
+  }
+
+  // The built export files wait here so the "tap to save" button can use them.
+  let pendingExportFiles = null;
+
+  // Hands the finished files to the user. iPhone Safari (especially the installed
   // home-screen app) silently ignores hidden download links, so we prefer the native
-  // share sheet ("Save to Files", AirDrop, Mail...) and only fall back to a link.
-  async function deliverExportFile(file) {
-    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+  // share sheet ("Save to Files", AirDrop, Mail...) and only fall back to links.
+  async function deliverExportFiles(files) {
+    if (navigator.canShare && navigator.canShare({ files })) {
       try {
-        await navigator.share({ files: [file], title: 'Kids Journal export' });
+        await navigator.share({ files, title: 'Kids Journal export' });
+        xlog('share sheet closed');
         return true;
       } catch (err) {
         if (err && err.name === 'AbortError') return true; // user closed the sheet on purpose
+        xlog('share refused: ' + (err && err.name));
         return false; // e.g. NotAllowedError: the tap was too long ago — needs a fresh tap
       }
     }
-    // No file sharing (e.g. desktop browsers): classic download link.
-    const url = URL.createObjectURL(file);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = file.name;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    // No file sharing (e.g. desktop browsers): classic download links.
+    for (const file of files) {
+      const url = URL.createObjectURL(file);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = file.name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+      await new Promise((r) => setTimeout(r, 400));
+    }
     return true;
   }
 
@@ -536,6 +654,7 @@
     const total = entries.length + notes.length;
     xlog(`loaded ${entries.length} moments, ${notes.length} notes`);
     const zip = createZip();
+    const doc = createDocx();
     const journal = [];
     let done = 0;
     const used = new Set();
@@ -546,17 +665,28 @@
       used.add(name);
       return name;
     };
+    const longDate = (iso) => new Date(iso).toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+    const timeOf = (iso) => new Date(iso).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+
+    doc.heading('Kids Journal', 1);
+    doc.meta(`Exported ${longDate(new Date().toISOString())}`);
+    let lastDay = '';
 
     for (const entry of entries) {
       const folder = folderFor('Moments', stampFor(entry.createdAt));
       xlog(`moment ${done + 1}/${total}: reading photos`);
-      const photos = await DB.getPhotosForEntry(entry.id);
+      const photos = (await DB.getPhotosForEntry(entry.id)).sort((x, y) => (x.createdAt || 0) - (y.createdAt || 0));
+      const dayKey = new Date(entry.createdAt).toDateString();
+      if (dayKey !== lastDay) { doc.heading(longDate(entry.createdAt), 2); lastDay = dayKey; }
+      doc.meta(timeOf(entry.createdAt));
+      doc.text(entry.text);
       const names = [];
       let n = 1;
       for (const p of photos) {
         const fname = `photo-${n++}.${extFor(p.blob)}`;
         xlog(`  photo ${p.blob.size} bytes ${p.blob.type}`);
         await zip.add(`${folder}/${fname}`, p.blob);
+        await doc.photo(p.blob, fname);
         names.push(fname);
       }
       await zip.add(`${folder}/moment.txt`, `${stampFor(entry.createdAt)}\n\n${entry.text || ''}\n`);
@@ -567,14 +697,19 @@
 
     xlog('moments done');
     const noteLines = [];
+    if (notes.length) doc.heading('Notes', 1);
     for (const note of notes) {
       const folder = folderFor('Notes', stampFor(note.createdAt), safeName(note.title));
-      const photos = await DB.getPhotosForNote(note.id);
+      const photos = (await DB.getPhotosForNote(note.id)).sort((x, y) => (x.createdAt || 0) - (y.createdAt || 0));
+      doc.heading(note.title || '(untitled)', 3);
+      doc.meta(`${longDate(note.createdAt)}, ${timeOf(note.createdAt)}`);
+      doc.text(note.text);
       const names = [];
       let n = 1;
       for (const p of photos) {
         const fname = `photo-${n++}.${extFor(p.blob)}`;
         await zip.add(`${folder}/${fname}`, p.blob);
+        await doc.photo(p.blob, fname);
         names.push(fname);
       }
       const body = `${note.title || '(untitled)'}\n${stampFor(note.createdAt)}\n\n${note.text || ''}\n`;
@@ -588,24 +723,26 @@
     await zip.add('journal.txt', `KIDS JOURNAL — exported ${stampFor(new Date().toISOString())}\n\nMOMENTS\n\n${journal.join('\n')}\n${noteLines.length ? `\nNOTES\n\n${noteLines.join('\n')}\n` : ''}`);
     await zip.add('tasks.json', JSON.stringify(tasks, null, 2));
 
-    const filename = `kids-journal-export-${new Date().toISOString().slice(0, 10)}.zip`;
-    const file = new File([zip.finish()], filename, { type: 'application/zip' });
-    xlog(`zip built ${file.size} bytes; opening share sheet`);
+    const day = new Date().toISOString().slice(0, 10);
+    const zipFile = new File([zip.finish()], `kids-journal-export-${day}.zip`, { type: 'application/zip' });
+    const docxFile = new File([await doc.finish()], `kids-journal-${day}.docx`, { type: DOCX_MIME });
+    xlog(`built docx ${docxFile.size} bytes, zip ${zipFile.size} bytes; opening share sheet`);
+    const files = [docxFile, zipFile];
 
     // Try straight away; if Safari refuses (the original tap has expired while we
-    // built the file), show a button so the user's next tap can do it.
-    const delivered = await deliverExportFile(file);
+    // built the files), show a button so the user's next tap can do it.
+    const delivered = await deliverExportFiles(files);
     if (!delivered) {
-      pendingExportFile = file;
+      pendingExportFiles = files;
       $('#export-ready').hidden = false;
     }
   }
 
   async function savePendingExport() {
-    if (!pendingExportFile) return;
-    const ok = await deliverExportFile(pendingExportFile);
+    if (!pendingExportFiles) return;
+    const ok = await deliverExportFiles(pendingExportFiles);
     if (ok) {
-      pendingExportFile = null;
+      pendingExportFiles = null;
       $('#export-ready').hidden = true;
     } else {
       alert('Your browser would not open the save/share sheet. Try opening Kids Journal in Safari rather than the home-screen icon, then export again.');
