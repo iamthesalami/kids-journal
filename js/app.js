@@ -35,6 +35,7 @@
       lastHomeView = currentView;
     }
     currentView = name;
+    if (taskSelectMode && name !== 'tasks') setTaskSelectMode(false); // don't leave "picking" mode dangling
     $$('.view').forEach((v) => (v.hidden = v.id !== `view-${name}`));
     $('#bottom-bar').hidden = !isHomeView;
     $('#btn-settings').hidden = !isHomeView;
@@ -913,24 +914,77 @@
   let tasks = loadTasks();
   let dragState = null;
 
+  // "Do Today" shortlist: a task is on it when task.todayDate equals today's
+  // local date. Storing the date (not just true/false) means yesterday's picks
+  // quietly drop back into the normal list, so each day starts with a fresh
+  // shortlist. Older tasks without the field are simply "not today".
+  const localDateKey = () => {
+    const d = new Date();
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  };
+  const isTodayTask = (t) => t.todayDate === localDateKey();
+
+  let taskSelectMode = false;
+  const selectedTaskIds = new Set();
+
+  function updateTaskSelectBar() {
+    $('#task-select-count').textContent = `${selectedTaskIds.size} selected`;
+  }
+
+  function setTaskSelectMode(on) {
+    taskSelectMode = on;
+    selectedTaskIds.clear();
+    $('#task-select-bar').hidden = !on;
+    $('#btn-task-select').hidden = on;
+    updateTaskSelectBar();
+    renderTasks();
+  }
+
+  function applyTodayToSelection(makeToday) {
+    if (selectedTaskIds.size === 0) { setTaskSelectMode(false); return; }
+    for (const t of tasks) {
+      if (!selectedTaskIds.has(t.id)) continue;
+      if (makeToday) t.todayDate = localDateKey();
+      else delete t.todayDate;
+    }
+    saveTasks();
+    setTaskSelectMode(false);
+  }
+
   function buildTaskRow(task) {
     const row = document.createElement('div');
-    row.className = 'task-row' + (task.done ? ' done' : '');
+    row.className = 'task-row' + (task.done ? ' done' : '') + (isTodayTask(task) ? ' today' : '') + (taskSelectMode ? ' selecting' : '');
     row.dataset.id = task.id;
 
     const checkbox = document.createElement('input');
     checkbox.type = 'checkbox';
-    checkbox.checked = task.done;
-    checkbox.addEventListener('change', () => {
-      task.done = checkbox.checked;
-      saveTasks();
-      row.classList.toggle('done', task.done);
-      updateClearCompletedVisibility();
-    });
+    if (taskSelectMode) {
+      // While picking, the checkbox means "selected" rather than "done".
+      checkbox.checked = selectedTaskIds.has(task.id);
+      checkbox.addEventListener('change', () => {
+        if (checkbox.checked) selectedTaskIds.add(task.id); else selectedTaskIds.delete(task.id);
+        updateTaskSelectBar();
+      });
+      row.addEventListener('click', (e) => {
+        if (e.target === checkbox) return;
+        checkbox.checked = !checkbox.checked;
+        checkbox.dispatchEvent(new Event('change'));
+      });
+    } else {
+      checkbox.checked = task.done;
+      checkbox.addEventListener('change', () => {
+        task.done = checkbox.checked;
+        saveTasks();
+        row.classList.toggle('done', task.done);
+        updateClearCompletedVisibility();
+        updateTodaySummary();
+      });
+    }
     row.appendChild(checkbox);
 
     const text = document.createElement('input');
     text.type = 'text';
+    text.readOnly = taskSelectMode;
     text.value = task.text;
     text.addEventListener('input', () => {
       task.text = text.value;
@@ -963,8 +1017,18 @@
     const list = $('#task-list');
     list.innerHTML = '';
     $('#task-empty').hidden = tasks.length !== 0;
-    for (const task of tasks) list.appendChild(buildTaskRow(task));
+    // Do Today tasks first. Array.sort is stable, so everything keeps its own
+    // order within each group (and the underlying saved order is untouched).
+    const ordered = tasks.slice().sort((a, b) => (isTodayTask(b) ? 1 : 0) - (isTodayTask(a) ? 1 : 0));
+    for (const task of ordered) list.appendChild(buildTaskRow(task));
     updateClearCompletedVisibility();
+    updateTodaySummary();
+  }
+
+  function updateTodaySummary() {
+    const today = tasks.filter(isTodayTask);
+    const el = $('#task-today-summary');
+    el.textContent = today.length ? `Do Today: ${today.filter((t) => t.done).length} of ${today.length} done` : '';
   }
 
   function updateClearCompletedVisibility() {
@@ -1295,6 +1359,10 @@
       input.focus();
     });
     $('#btn-clear-completed').addEventListener('click', clearCompletedTasks);
+    $('#btn-task-select').addEventListener('click', () => setTaskSelectMode(true));
+    $('#btn-task-select-cancel').addEventListener('click', () => setTaskSelectMode(false));
+    $('#btn-task-today').addEventListener('click', () => applyTodayToSelection(true));
+    $('#btn-task-untoday').addEventListener('click', () => applyTodayToSelection(false));
 
     $('#btn-entry-back').addEventListener('click', () => { showView('timeline'); renderTimeline(); });
     $('#btn-save-entry').addEventListener('click', saveEntry);
@@ -1335,7 +1403,7 @@
     updateBottomBarNav();
     reportInterruptedExport();
     // Keep in step with CACHE_NAME in sw.js: shows which build of the app is running.
-    $('#app-version').textContent = 'Version 14';
+    $('#app-version').textContent = 'Version 15';
 
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.register('./sw.js').catch(() => { /* offline caching just won't be available */ });

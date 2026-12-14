@@ -57,10 +57,22 @@
       </button>
     </div>
 
+    <div class="task-toolbar">
+      <span id="task-today-summary" class="task-today-summary"></span>
+      <button id="btn-task-select" class="text-btn" type="button">Select</button>
+    </div>
     <div id="task-list" class="task-list"></div>
     <p id="task-empty" class="empty-state" hidden>No tasks yet.<br>Dictate one above, then tap Return to add it.</p>
 
     <button id="btn-clear-completed" class="text-btn" type="button" hidden>Clear completed</button>
+
+    <!-- Shown while picking tasks for the "Do Today" shortlist. -->
+    <div id="task-select-bar" class="select-bar" hidden>
+      <span id="task-select-count">0 selected</span>
+      <button id="btn-task-today" type="button" class="btn-primary btn-small">Do Today</button>
+      <button id="btn-task-untoday" type="button" class="btn-secondary btn-small">Remove</button>
+      <button id="btn-task-select-cancel" type="button" class="btn-secondary btn-small">Cancel</button>
+    </div>
   </section>
 
   <!-- ===================== NOTES ===================== -->

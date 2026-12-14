@@ -18,6 +18,7 @@
   --border: #ddd2b8;
   --danger: #9c4a3c;
   --shadow: none;
+  --today-bg: #f1e4cc;
 
   /* Note colour tags — muted/dusty so they sit quietly alongside the rest
      of the parchment palette instead of shouting like bright pastels. */
@@ -39,6 +40,7 @@
     --accent-text: #201a12;
     --border: #423c2c;
     --danger: #d98a7a;
+    --today-bg: #3a2e1c;
 
     --note-rose: #7a5049;
     --note-sage: #59623f;
@@ -321,6 +323,32 @@ h1 {
   opacity: 0.6;
   box-shadow: var(--shadow);
 }
+
+/* Do Today: tinted row + accent stripe. Negative margin keeps the text aligned with other rows. */
+.task-row.today {
+  background: var(--today-bg);
+  box-shadow: inset 3px 0 0 var(--accent);
+  margin: 0 -8px;
+  padding: 10px 8px 10px 11px;
+}
+.task-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 18px 0;
+}
+.task-today-summary {
+  font-size: 0.78rem;
+  font-style: italic;
+  letter-spacing: 0.04em;
+  color: var(--accent);
+}
+/* Picking mode: show only the selection checkbox, make the whole row tappable. */
+.task-row.selecting { cursor: pointer; }
+.task-row.selecting input[type="text"] { pointer-events: none; }
+.task-row.selecting .task-drag-handle,
+.task-row.selecting .task-delete { display: none; }
+#task-select-count { flex: 1; font-style: italic; color: var(--text-muted); }
 
 .task-row input[type="checkbox"] {
   width: 22px;
